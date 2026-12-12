@@ -1,0 +1,181 @@
+#![cfg(test)]
+
+use super::*;
+use soroban_sdk::{
+    testutils::{Address as _, Ledger},
+    token::{Client as TokenClient, StellarAssetClient},
+    Address, BytesN, Env,
+};
+
+fn create_token<'a>(env: &Env, admin: &Address) -> (Address, StellarAssetClient<'a>, TokenClient<'a>) {
+    let sac = env.register_stellar_asset_contract_v2(admin.clone());
+    let addr = sac.address();
+    (
+        addr.clone(),
+        StellarAssetClient::new(env, &addr),
+        TokenClient::new(env, &addr),
+    )
+}
+
+#[test]
+fn test_arm_and_disarm_seat() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(EjectorSeatContract, ());
+    let client = EjectorSeatContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let watchtower = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let watched = Address::generate(&env);
+    let exit = Address::generate(&env);
+
+    client.init(&admin, &watchtower);
+
+    let seat = client.arm_seat(
+        &owner,
+        &watched,
+        &exit,
+        &1_000_000,
+        &950_000,
+        &(TRIGGER_FLAG_TOGGLE | TRIGGER_SIGNER_CHANGE),
+        &75,
+    );
+    assert!(seat.active);
+    assert_eq!(seat.max_amount, 1_000_000);
+
+    client.disarm_seat(&owner, &watched);
+    let stored = client.get_seat(&owner, &watched).unwrap();
+    assert!(!stored.active);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn test_unauthorized_watchtower_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(EjectorSeatContract, ());
+    let client = EjectorSeatContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let watchtower = Address::generate(&env);
+    let rogue = Address::generate(&env);
+    let asset = Address::generate(&env);
+
+    client.init(&admin, &watchtower);
+
+    let hash = BytesN::from_array(&env, &[1u8; 32]);
+    client.publish_alert(&rogue, &asset, &TRIGGER_FLAG_TOGGLE, &90, &hash);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_trigger_eject_fails_without_alert() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(EjectorSeatContract, ());
+    let client = EjectorSeatContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let watchtower = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let filler = Address::generate(&env);
+    let watched = Address::generate(&env);
+    let exit = Address::generate(&env);
+
+    client.init(&admin, &watchtower);
+    client.arm_seat(&owner, &watched, &exit, &500, &450, &TRIGGER_FLAG_TOGGLE, &70);
+
+    client.trigger_eject(&owner, &watched, &filler, &500, &480);
+}
+
+#[test]
+fn test_full_non_custodial_eject_flow() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|l| {
+        l.sequence_number = 12345;
+        l.timestamp = 1_700_000_000;
+    });
+
+    let contract_id = env.register(EjectorSeatContract, ());
+    let client = EjectorSeatContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let watchtower = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let filler = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let (watched_addr, watched_sac, watched_tok) = create_token(&env, &token_admin);
+    let (exit_addr, exit_sac, exit_tok) = create_token(&env, &token_admin);
+
+    watched_sac.mint(&owner, &1_000);
+    exit_sac.mint(&filler, &2_000);
+
+    // Owner grants non-custodial allowance to the EjectorSeat contract
+    watched_tok.approve(&owner, &contract_id, &1_000, &20_000);
+
+    client.init(&admin, &watchtower);
+    client.arm_seat(
+        &owner,
+        &watched_addr,
+        &exit_addr,
+        &1_000,
+        &900,
+        &(TRIGGER_FLAG_TOGGLE | TRIGGER_TOML_TAMPER),
+        &80,
+    );
+
+    // Watchtower detects CLAWBACK flag enabled and publishes on-chain alert
+    let evidence = BytesN::from_array(&env, &[0xAB; 32]);
+    client.publish_alert(&watchtower, &watched_addr, &TRIGGER_FLAG_TOGGLE, &95, &evidence);
+    assert_eq!(client.get_alert_count(), 1);
+
+    // Filler executes permissionless atomic exit
+    client.trigger_eject(&owner, &watched_addr, &filler, &1_000, &940);
+
+    assert_eq!(watched_tok.balance(&owner), 0);
+    assert_eq!(watched_tok.balance(&filler), 1_000);
+    assert_eq!(exit_tok.balance(&owner), 940);
+    assert_eq!(exit_tok.balance(&filler), 1_060);
+
+    let seat_after = client.get_seat(&owner, &watched_addr).unwrap();
+    assert!(!seat_after.active);
+    assert_eq!(seat_after.triggered_at, 1_700_000_000);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #10)")]
+fn test_slippage_protection_enforced() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(EjectorSeatContract, ());
+    let client = EjectorSeatContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let watchtower = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let filler = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let (watched_addr, watched_sac, watched_tok) = create_token(&env, &token_admin);
+    let (exit_addr, exit_sac, _) = create_token(&env, &token_admin);
+
+    watched_sac.mint(&owner, &1_000);
+    exit_sac.mint(&filler, &2_000);
+    watched_tok.approve(&owner, &contract_id, &1_000, &20_000);
+
+    client.init(&admin, &watchtower);
+    client.arm_seat(&owner, &watched_addr, &exit_addr, &1_000, &900, &TRIGGER_FLAG_TOGGLE, &50);
+
+    let evidence = BytesN::from_array(&env, &[0xCD; 32]);
+    client.publish_alert(&watchtower, &watched_addr, &TRIGGER_FLAG_TOGGLE, &95, &evidence);
+
+    // Filler tries to give less than min_exit_amount (850 < 900)
+    client.trigger_eject(&owner, &watched_addr, &filler, &1_000, &850);
+}
