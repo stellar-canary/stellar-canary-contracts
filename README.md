@@ -1,5 +1,7 @@
 # stellar-canary-contracts
 
+[![CI](https://github.com/stellar-canary/stellar-canary-contracts/actions/workflows/ci.yml/badge.svg)](https://github.com/stellar-canary/stellar-canary-contracts/actions/workflows/ci.yml)
+
 Non-custodial **Ejector Seat** Soroban smart contract (`ejector-seat`) for the [Stellar Canary](https://github.com/stellar-canary) security immune system.
 
 ---
@@ -28,15 +30,20 @@ Non-custodial **Ejector Seat** Soroban smart contract (`ejector-seat`) for the [
 ## Contract Interface
 
 ### Methods
-- `init(env, admin: Address, initial_watchtower: Address)`
+- `init(env, admin: Address, initial_watchtower: Address)` *(requires `admin` auth)*
+- `set_admin(env, new_admin: Address)` *(admin only)*
 - `set_watchtower(env, watchtower: Address, enabled: bool)` *(admin only)*
+- `set_quorum(env, threshold: u32)` *(admin only; enables M-of-N watchtower quorum)*
+- `get_quorum(env) -> u32`
 - `arm_seat(env, owner, watched_token, exit_token, max_amount, min_exit_amount, trigger_mask, min_severity) -> SeatPolicy` *(owner auth)*
 - `disarm_seat(env, owner, watched_token)` *(owner auth)*
+- `extend_seat_ttl(env, owner, watched_token)` *(permissionless TTL keeper)*
 - `get_seat(env, owner, watched_token) -> Option<SeatPolicy>`
-- `publish_alert(env, reporter, asset, trigger_flags, severity, evidence_hash) -> CanaryAlert` *(authorized watchtower auth)*
+- `publish_alert(env, reporter, asset, trigger_flags, severity, evidence_hash) -> CanaryAlert` *(authorized watchtower auth; supports M-of-N quorum)*
+- `clear_alert(env, caller, asset)` *(admin or authorized watchtower auth)*
 - `get_alert(env, asset) -> Option<CanaryAlert>`
 - `get_alert_count(env) -> u64`
-- `trigger_eject(env, owner, watched_token, filler, amount_in, exit_amount)` *(filler auth, gated by matching `CanaryAlert`)*
+- `trigger_eject(env, owner, watched_token, filler, amount_in, exit_amount)` *(filler auth, gated by fresh non-expired `CanaryAlert` & proportional slippage floor)*
 - `manual_eject(env, owner, watched_token, filler, amount_in, exit_amount)` *(owner + filler auth)*
 
 ### Error Codes (`EjectorError`)
@@ -50,6 +57,8 @@ Non-custodial **Ejector Seat** Soroban smart contract (`ejector-seat`) for the [
 - `8`: `SeverityTooLow`
 - `9`: `AmountExceedsMax`
 - `10`: `SlippageExceeded`
+- `11`: `AlertStale`
+- `12`: `AlertExpired`
 
 ---
 
@@ -59,11 +68,12 @@ Non-custodial **Ejector Seat** Soroban smart contract (`ejector-seat`) for the [
 - Rust `1.84+` with `wasm32v1-none` target (`rustup target add wasm32v1-none`)
 - Stellar CLI `30.0.0+` (`stellar --version`)
 
-### Run Unit Tests
+### Run Unit Tests & Clippy
 ```bash
 cargo test
+cargo clippy --all-targets -- -D warnings
 ```
-Covers: `test_arm_and_disarm_seat`, `test_unauthorized_watchtower_rejected`, `test_trigger_eject_fails_without_alert`, `test_full_non_custodial_eject_flow`, and `test_slippage_protection_enforced`.
+Covers 12 unit tests including: `test_arm_and_disarm_seat`, `test_unauthorized_watchtower_rejected`, `test_trigger_eject_fails_without_alert`, `test_full_non_custodial_eject_flow`, `test_slippage_protection_enforced`, `test_stale_alert_before_arm_rejected`, `test_expired_alert_rejected`, `test_clear_alert_prevents_eject`, `test_partial_fill_proportional_slippage`, `test_set_admin_and_revoke_watchtower`, `test_manual_eject_flow`, and `test_multi_watchtower_quorum_alert`.
 
 ### Build Optimized WASM
 ```bash
@@ -72,6 +82,10 @@ stellar contract build
 Outputs `target/wasm32v1-none/release/ejector_seat.wasm`.
 
 ### Deploy to Stellar Testnet
+```bash
+SOURCE_IDENTITY=deployer ADMIN_ADDR=G... WATCHTOWER_ADDR=G... ./scripts/deploy-testnet.sh
+```
+Or manually:
 ```bash
 stellar contract deploy \
   --wasm target/wasm32v1-none/release/ejector_seat.wasm \
@@ -150,16 +164,18 @@ stellar contract invoke \
 |---|---|---|
 | `Admin` | `instance()` | Contract administrator address |
 | `AlertCount` | `instance()` | Monotonic counter of published `CanaryAlert` records |
+| `QuorumThreshold` | `instance()` | M-of-N watchtower quorum threshold (defaults to `1`) |
 | `Watchtower(Address)` | `persistent()` | `bool` authorization flag per Watchtower reporter |
 | `Seat(Address, Address)` | `persistent()` | `(owner, watched_token) -> SeatPolicy` |
-| `Alert(Address)` | `persistent()` | `asset -> CanaryAlert` (latest verified alert) |
+| `Alert(Address)` | `persistent()` | `asset -> CanaryAlert` (latest verified alert, 1h TTL) |
+| `AlertVotes(Address, u32, BytesN<32>)` | `persistent()` | Pending watchtower votes for M-of-N quorum |
 
-> **Soroban TTL Note:** In production, `SeatPolicy` and `Watchtower` persistent entries should have their ledger TTL periodically extended via `env.storage().persistent().extend_ttl(...)` or an off-chain TTL keeper so long-lived seats are never archived off-ledger.
+> **Soroban TTL Lifecycle:** Every state write automatically extends instance and persistent ledger TTLs (`17,280` threshold -> `518,400` ledgers), and `extend_seat_ttl` allows any keeper to renew long-lived `SeatPolicy` entries.
 
 ---
 
 ## Contributing & License
 
-Pull requests are welcome. Please run `cargo test` and `stellar contract build` before submitting changes.
+Contributions are welcome! See [CONTRIBUTING.md](./CONTRIBUTING.md) and [SECURITY.md](./SECURITY.md). Please run `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `stellar contract build` before submitting changes.
 
 Licensed under the [MIT License](./LICENSE).
