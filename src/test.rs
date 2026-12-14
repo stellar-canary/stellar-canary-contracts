@@ -179,3 +179,104 @@ fn test_slippage_protection_enforced() {
     // Filler tries to give less than min_exit_amount (850 < 900)
     client.trigger_eject(&owner, &watched_addr, &filler, &1_000, &850);
 }
+
+#[test]
+#[should_panic(expected = "Error(Contract, #11)")]
+fn test_stale_alert_before_arm_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|l| {
+        l.timestamp = 1_000;
+    });
+
+    let contract_id = env.register(EjectorSeatContract, ());
+    let client = EjectorSeatContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let watchtower = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let filler = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let (watched_addr, _, _) = create_token(&env, &token_admin);
+    let (exit_addr, _, _) = create_token(&env, &token_admin);
+
+    client.init(&admin, &watchtower);
+
+    let evidence = BytesN::from_array(&env, &[0x11; 32]);
+    client.publish_alert(&watchtower, &watched_addr, &TRIGGER_FLAG_TOGGLE, &95, &evidence);
+
+    // Owner arms seat AFTER the old alert was published
+    env.ledger().with_mut(|l| {
+        l.timestamp = 1_500;
+    });
+    client.arm_seat(&owner, &watched_addr, &exit_addr, &1_000, &900, &TRIGGER_FLAG_TOGGLE, &50);
+
+    client.trigger_eject(&owner, &watched_addr, &filler, &1_000, &950);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #12)")]
+fn test_expired_alert_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|l| {
+        l.timestamp = 1_000;
+    });
+
+    let contract_id = env.register(EjectorSeatContract, ());
+    let client = EjectorSeatContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let watchtower = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let filler = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let (watched_addr, _, _) = create_token(&env, &token_admin);
+    let (exit_addr, _, _) = create_token(&env, &token_admin);
+
+    client.init(&admin, &watchtower);
+    client.arm_seat(&owner, &watched_addr, &exit_addr, &1_000, &900, &TRIGGER_FLAG_TOGGLE, &50);
+
+    let evidence = BytesN::from_array(&env, &[0x22; 32]);
+    client.publish_alert(&watchtower, &watched_addr, &TRIGGER_FLAG_TOGGLE, &95, &evidence);
+
+    // Advance past DEFAULT_ALERT_TTL_SECS (3600)
+    env.ledger().with_mut(|l| {
+        l.timestamp = 1_000 + DEFAULT_ALERT_TTL_SECS + 1;
+    });
+
+    client.trigger_eject(&owner, &watched_addr, &filler, &1_000, &950);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_clear_alert_prevents_eject() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(EjectorSeatContract, ());
+    let client = EjectorSeatContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let watchtower = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let filler = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let (watched_addr, _, _) = create_token(&env, &token_admin);
+    let (exit_addr, _, _) = create_token(&env, &token_admin);
+
+    client.init(&admin, &watchtower);
+    client.arm_seat(&owner, &watched_addr, &exit_addr, &1_000, &900, &TRIGGER_FLAG_TOGGLE, &50);
+
+    let evidence = BytesN::from_array(&env, &[0x33; 32]);
+    client.publish_alert(&watchtower, &watched_addr, &TRIGGER_FLAG_TOGGLE, &95, &evidence);
+    assert!(client.get_alert(&watched_addr).is_some());
+
+    client.clear_alert(&admin, &watched_addr);
+    assert!(client.get_alert(&watched_addr).is_none());
+
+    client.trigger_eject(&owner, &watched_addr, &filler, &1_000, &950);
+}

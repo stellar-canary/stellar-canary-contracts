@@ -10,6 +10,8 @@ pub const TRIGGER_FLAG_TOGGLE: u32 = 1 << 1; // 2
 pub const TRIGGER_TOML_TAMPER: u32 = 1 << 2; // 4
 pub const TRIGGER_SUPPLY_SPIKE: u32 = 1 << 3; // 8
 pub const TRIGGER_CRITICAL_SCORE: u32 = 1 << 4; // 16
+/// Default alert validity window (1 hour).
+pub const DEFAULT_ALERT_TTL_SECS: u64 = 3600;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -25,6 +27,8 @@ pub enum EjectorError {
     SeverityTooLow = 8,
     AmountExceedsMax = 9,
     SlippageExceeded = 10,
+    AlertStale = 11,
+    AlertExpired = 12,
 }
 
 #[contracttype]
@@ -50,6 +54,7 @@ pub struct CanaryAlert {
     pub severity: u32,
     pub ledger: u32,
     pub timestamp: u64,
+    pub expires_at: u64,
     pub evidence_hash: BytesN<32>,
     pub reporter: Address,
 }
@@ -204,12 +209,14 @@ impl EjectorSeatContract {
             return Err(EjectorError::InvalidPolicy);
         }
 
+        let now = env.ledger().timestamp();
         let alert = CanaryAlert {
             asset: asset.clone(),
             trigger_flags,
             severity,
             ledger: env.ledger().sequence(),
-            timestamp: env.ledger().timestamp(),
+            timestamp: now,
+            expires_at: now.saturating_add(DEFAULT_ALERT_TTL_SECS),
             evidence_hash,
             reporter,
         };
@@ -238,6 +245,31 @@ impl EjectorSeatContract {
     /// Read the latest CanaryAlert for an asset.
     pub fn get_alert(env: Env, asset: Address) -> Option<CanaryAlert> {
         env.storage().persistent().get(&DataKey::Alert(asset))
+    }
+
+    /// Admin or authorized Watchtower clears a resolved alert for an asset.
+    pub fn clear_alert(env: Env, caller: Address, asset: Address) -> Result<(), EjectorError> {
+        caller.require_auth();
+
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EjectorError::NotInitialized)?;
+        let is_watchtower: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Watchtower(caller.clone()))
+            .unwrap_or(false);
+
+        if caller != admin && !is_watchtower {
+            return Err(EjectorError::UnauthorizedWatchtower);
+        }
+
+        env.storage().persistent().remove(&DataKey::Alert(asset.clone()));
+        env.events()
+            .publish((symbol_short!("canary"), symbol_short!("cleared")), asset);
+        Ok(())
     }
 
     /// Total number of alerts published on-chain.
@@ -283,6 +315,12 @@ impl EjectorSeatContract {
         }
         if alert.severity < seat.min_severity {
             return Err(EjectorError::SeverityTooLow);
+        }
+        if alert.timestamp < seat.armed_at {
+            return Err(EjectorError::AlertStale);
+        }
+        if env.ledger().timestamp() > alert.expires_at {
+            return Err(EjectorError::AlertExpired);
         }
 
         Self::execute_swap(&env, &mut seat, &filler, amount_in, exit_amount)?;
