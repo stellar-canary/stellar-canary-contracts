@@ -1,8 +1,8 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, token, Address, BytesN, Env,
-    Vec,
+    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, BytesN,
+    Env, Vec,
 };
 
 /// Trigger bitmask flags matching Watchtower incident types.
@@ -78,6 +78,58 @@ pub enum DataKey {
     AlertVotes(Address, u32, BytesN<32>), // (asset, trigger_flags, evidence_hash)
 }
 
+#[contractevent(topics = ["admin", "changed"])]
+pub struct AdminChangedEvent {
+    pub new_admin: Address,
+}
+
+#[contractevent(topics = ["seat", "armed"])]
+pub struct SeatArmedEvent {
+    pub owner: Address,
+    pub watched_token: Address,
+}
+
+#[contractevent(topics = ["seat", "disarmed"])]
+pub struct SeatDisarmedEvent {
+    pub owner: Address,
+    pub watched_token: Address,
+}
+
+#[contractevent(topics = ["canary", "vote"])]
+pub struct CanaryVoteEvent {
+    pub asset: Address,
+    pub trigger_flags: u32,
+    pub votes: u32,
+}
+
+#[contractevent(topics = ["canary", "alert"])]
+pub struct CanaryAlertEvent {
+    pub asset: Address,
+    pub trigger_flags: u32,
+    pub severity: u32,
+}
+
+#[contractevent(topics = ["canary", "cleared"])]
+pub struct CanaryClearedEvent {
+    pub asset: Address,
+}
+
+#[contractevent(topics = ["eject", "executed"])]
+pub struct EjectExecutedEvent {
+    pub owner: Address,
+    pub watched_token: Address,
+    pub amount_in: i128,
+    pub exit_amount: i128,
+}
+
+#[contractevent(topics = ["eject", "manual"])]
+pub struct EjectManualEvent {
+    pub owner: Address,
+    pub watched_token: Address,
+    pub amount_in: i128,
+    pub exit_amount: i128,
+}
+
 #[contract]
 pub struct EjectorSeatContract;
 
@@ -110,8 +162,7 @@ impl EjectorSeatContract {
 
         env.storage().instance().set(&DataKey::Admin, &new_admin);
         Self::extend_instance_ttl(&env);
-        env.events()
-            .publish((symbol_short!("admin"), symbol_short!("changed")), new_admin);
+        AdminChangedEvent { new_admin }.publish(&env);
         Ok(())
     }
 
@@ -205,8 +256,11 @@ impl EjectorSeatContract {
         Self::extend_persistent_ttl(&env, &seat_key);
         Self::extend_instance_ttl(&env);
 
-        env.events()
-            .publish((symbol_short!("seat"), symbol_short!("armed")), (owner, watched_token));
+        SeatArmedEvent {
+            owner,
+            watched_token,
+        }
+        .publish(&env);
 
         Ok(policy)
     }
@@ -230,10 +284,11 @@ impl EjectorSeatContract {
         env.storage().persistent().set(&key, &seat);
         Self::extend_persistent_ttl(&env, &key);
 
-        env.events().publish(
-            (symbol_short!("seat"), symbol_short!("disarmed")),
-            (owner, watched_token),
-        );
+        SeatDisarmedEvent {
+            owner,
+            watched_token,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -304,10 +359,12 @@ impl EjectorSeatContract {
                 Self::extend_persistent_ttl(&env, &vote_key);
                 Self::extend_instance_ttl(&env);
 
-                env.events().publish(
-                    (symbol_short!("canary"), symbol_short!("vote")),
-                    (asset.clone(), trigger_flags, votes.len()),
-                );
+                CanaryVoteEvent {
+                    asset: asset.clone(),
+                    trigger_flags,
+                    votes: votes.len(),
+                }
+                .publish(&env);
 
                 return Ok(CanaryAlert {
                     asset,
@@ -349,10 +406,12 @@ impl EjectorSeatContract {
             .set(&DataKey::AlertCount, &(count + 1));
         Self::extend_instance_ttl(&env);
 
-        env.events().publish(
-            (symbol_short!("canary"), symbol_short!("alert")),
-            (asset, trigger_flags, severity),
-        );
+        CanaryAlertEvent {
+            asset,
+            trigger_flags,
+            severity,
+        }
+        .publish(&env);
 
         Ok(alert)
     }
@@ -382,8 +441,7 @@ impl EjectorSeatContract {
         }
 
         env.storage().persistent().remove(&DataKey::Alert(asset.clone()));
-        env.events()
-            .publish((symbol_short!("canary"), symbol_short!("cleared")), asset);
+        CanaryClearedEvent { asset }.publish(&env);
         Ok(())
     }
 
@@ -443,10 +501,13 @@ impl EjectorSeatContract {
         Self::extend_persistent_ttl(&env, &key);
         Self::extend_instance_ttl(&env);
 
-        env.events().publish(
-            (symbol_short!("eject"), symbol_short!("executed")),
-            (owner, watched_token, amount_in, exit_amount),
-        );
+        EjectExecutedEvent {
+            owner,
+            watched_token,
+            amount_in,
+            exit_amount,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -478,10 +539,13 @@ impl EjectorSeatContract {
         Self::extend_persistent_ttl(&env, &key);
         Self::extend_instance_ttl(&env);
 
-        env.events().publish(
-            (symbol_short!("eject"), symbol_short!("manual")),
-            (owner, watched_token, amount_in, exit_amount),
-        );
+        EjectManualEvent {
+            owner,
+            watched_token,
+            amount_in,
+            exit_amount,
+        }
+        .publish(&env);
         Ok(())
     }
 
