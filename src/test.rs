@@ -280,3 +280,89 @@ fn test_clear_alert_prevents_eject() {
 
     client.trigger_eject(&owner, &watched_addr, &filler, &1_000, &950);
 }
+
+#[test]
+fn test_partial_fill_proportional_slippage() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(EjectorSeatContract, ());
+    let client = EjectorSeatContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let watchtower = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let filler = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let (watched_addr, watched_sac, watched_tok) = create_token(&env, &token_admin);
+    let (exit_addr, exit_sac, exit_tok) = create_token(&env, &token_admin);
+
+    watched_sac.mint(&owner, &500);
+    exit_sac.mint(&filler, &1_000);
+    watched_tok.approve(&owner, &contract_id, &500, &20_000);
+
+    client.init(&admin, &watchtower);
+    // Max 1000 -> Min 900 (0.9 ratio). Owner now only has 500, so proportional min is 450.
+    client.arm_seat(&owner, &watched_addr, &exit_addr, &1_000, &900, &TRIGGER_FLAG_TOGGLE, &50);
+    client.extend_seat_ttl(&owner, &watched_addr);
+
+    let evidence = BytesN::from_array(&env, &[0x44; 32]);
+    client.publish_alert(&watchtower, &watched_addr, &TRIGGER_FLAG_TOGGLE, &95, &evidence);
+
+    client.trigger_eject(&owner, &watched_addr, &filler, &500, &450);
+    assert_eq!(watched_tok.balance(&owner), 0);
+    assert_eq!(exit_tok.balance(&owner), 450);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn test_set_admin_and_revoke_watchtower() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(EjectorSeatContract, ());
+    let client = EjectorSeatContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let new_admin = Address::generate(&env);
+    let watchtower = Address::generate(&env);
+    let asset = Address::generate(&env);
+
+    client.init(&admin, &watchtower);
+    client.set_admin(&new_admin);
+    client.set_watchtower(&watchtower, &false);
+
+    let evidence = BytesN::from_array(&env, &[0x55; 32]);
+    client.publish_alert(&watchtower, &asset, &TRIGGER_FLAG_TOGGLE, &95, &evidence);
+}
+
+#[test]
+fn test_manual_eject_flow() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(EjectorSeatContract, ());
+    let client = EjectorSeatContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let watchtower = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let filler = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let (watched_addr, watched_sac, watched_tok) = create_token(&env, &token_admin);
+    let (exit_addr, exit_sac, exit_tok) = create_token(&env, &token_admin);
+
+    watched_sac.mint(&owner, &1_000);
+    exit_sac.mint(&filler, &1_000);
+    watched_tok.approve(&owner, &contract_id, &1_000, &20_000);
+
+    client.init(&admin, &watchtower);
+    client.arm_seat(&owner, &watched_addr, &exit_addr, &1_000, &900, &TRIGGER_FLAG_TOGGLE, &80);
+
+    // Owner manually ejects without waiting for an alert
+    client.manual_eject(&owner, &watched_addr, &filler, &1_000, &910);
+    assert_eq!(watched_tok.balance(&owner), 0);
+    assert_eq!(exit_tok.balance(&owner), 910);
+}

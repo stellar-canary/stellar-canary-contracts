@@ -13,6 +13,12 @@ pub const TRIGGER_CRITICAL_SCORE: u32 = 1 << 4; // 16
 /// Default alert validity window (1 hour).
 pub const DEFAULT_ALERT_TTL_SECS: u64 = 3600;
 
+/// Ledger TTL thresholds & extension targets (~5s/ledger -> 17,280 ≈ 1 day, 518,400 ≈ 30 days).
+const INSTANCE_TTL_THRESHOLD: u32 = 17_280;
+const INSTANCE_TTL_EXTEND_TO: u32 = 518_400;
+const PERSISTENT_TTL_THRESHOLD: u32 = 17_280;
+const PERSISTENT_TTL_EXTEND_TO: u32 = 518_400;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -79,11 +85,29 @@ impl EjectorSeatContract {
         if env.storage().instance().has(&DataKey::Admin) {
             return Err(EjectorError::AlreadyInitialized);
         }
+        admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
-        env.storage()
-            .persistent()
-            .set(&DataKey::Watchtower(initial_watchtower), &true);
+        let wt_key = DataKey::Watchtower(initial_watchtower);
+        env.storage().persistent().set(&wt_key, &true);
         env.storage().instance().set(&DataKey::AlertCount, &0u64);
+        Self::extend_instance_ttl(&env);
+        Self::extend_persistent_ttl(&env, &wt_key);
+        Ok(())
+    }
+
+    /// Admin-only: transfer admin role to a new address.
+    pub fn set_admin(env: Env, new_admin: Address) -> Result<(), EjectorError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EjectorError::NotInitialized)?;
+        admin.require_auth();
+
+        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        Self::extend_instance_ttl(&env);
+        env.events()
+            .publish((symbol_short!("admin"), symbol_short!("changed")), new_admin);
         Ok(())
     }
 
@@ -100,9 +124,10 @@ impl EjectorSeatContract {
             .ok_or(EjectorError::NotInitialized)?;
         admin.require_auth();
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Watchtower(watchtower), &enabled);
+        let wt_key = DataKey::Watchtower(watchtower);
+        env.storage().persistent().set(&wt_key, &enabled);
+        Self::extend_instance_ttl(&env);
+        Self::extend_persistent_ttl(&env, &wt_key);
         Ok(())
     }
 
@@ -143,9 +168,10 @@ impl EjectorSeatContract {
             triggered_at: 0,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Seat(owner.clone(), watched_token.clone()), &policy);
+        let seat_key = DataKey::Seat(owner.clone(), watched_token.clone());
+        env.storage().persistent().set(&seat_key, &policy);
+        Self::extend_persistent_ttl(&env, &seat_key);
+        Self::extend_instance_ttl(&env);
 
         env.events()
             .publish((symbol_short!("seat"), symbol_short!("armed")), (owner, watched_token));
@@ -170,11 +196,27 @@ impl EjectorSeatContract {
 
         seat.active = false;
         env.storage().persistent().set(&key, &seat);
+        Self::extend_persistent_ttl(&env, &key);
 
         env.events().publish(
             (symbol_short!("seat"), symbol_short!("disarmed")),
             (owner, watched_token),
         );
+        Ok(())
+    }
+
+    /// Permissionless keeper helper to extend a SeatPolicy entry's storage TTL.
+    pub fn extend_seat_ttl(
+        env: Env,
+        owner: Address,
+        watched_token: Address,
+    ) -> Result<(), EjectorError> {
+        let key = DataKey::Seat(owner, watched_token);
+        if !env.storage().persistent().has(&key) {
+            return Err(EjectorError::SeatNotFound);
+        }
+        Self::extend_persistent_ttl(&env, &key);
+        Self::extend_instance_ttl(&env);
         Ok(())
     }
 
@@ -221,9 +263,9 @@ impl EjectorSeatContract {
             reporter,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Alert(asset.clone()), &alert);
+        let alert_key = DataKey::Alert(asset.clone());
+        env.storage().persistent().set(&alert_key, &alert);
+        Self::extend_persistent_ttl(&env, &alert_key);
 
         let count: u64 = env
             .storage()
@@ -233,6 +275,7 @@ impl EjectorSeatContract {
         env.storage()
             .instance()
             .set(&DataKey::AlertCount, &(count + 1));
+        Self::extend_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("canary"), symbol_short!("alert")),
@@ -325,6 +368,8 @@ impl EjectorSeatContract {
 
         Self::execute_swap(&env, &mut seat, &filler, amount_in, exit_amount)?;
         env.storage().persistent().set(&key, &seat);
+        Self::extend_persistent_ttl(&env, &key);
+        Self::extend_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("eject"), symbol_short!("executed")),
@@ -358,6 +403,8 @@ impl EjectorSeatContract {
 
         Self::execute_swap(&env, &mut seat, &filler, amount_in, exit_amount)?;
         env.storage().persistent().set(&key, &seat);
+        Self::extend_persistent_ttl(&env, &key);
+        Self::extend_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("eject"), symbol_short!("manual")),
@@ -376,7 +423,15 @@ impl EjectorSeatContract {
         if amount_in <= 0 || amount_in > seat.max_amount {
             return Err(EjectorError::AmountExceedsMax);
         }
-        if exit_amount < seat.min_exit_amount {
+        // Proportional slippage floor (ceiling division) so partial/reduced-balance exits
+        // still enforce the exact same minimum exit price per unit.
+        let required_min_exit = seat
+            .min_exit_amount
+            .checked_mul(amount_in)
+            .and_then(|v| v.checked_add(seat.max_amount - 1))
+            .map(|v| v / seat.max_amount)
+            .ok_or(EjectorError::InvalidPolicy)?;
+        if exit_amount < required_min_exit {
             return Err(EjectorError::SlippageExceeded);
         }
 
@@ -390,6 +445,18 @@ impl EjectorSeatContract {
         seat.active = false;
         seat.triggered_at = env.ledger().timestamp();
         Ok(())
+    }
+
+    fn extend_instance_ttl(env: &Env) {
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+    }
+
+    fn extend_persistent_ttl(env: &Env, key: &DataKey) {
+        env.storage()
+            .persistent()
+            .extend_ttl(key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND_TO);
     }
 }
 
