@@ -366,3 +366,51 @@ fn test_manual_eject_flow() {
     assert_eq!(watched_tok.balance(&owner), 0);
     assert_eq!(exit_tok.balance(&owner), 910);
 }
+
+#[test]
+fn test_multi_watchtower_quorum_alert() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(EjectorSeatContract, ());
+    let client = EjectorSeatContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let wt1 = Address::generate(&env);
+    let wt2 = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let filler = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let (watched_addr, watched_sac, watched_tok) = create_token(&env, &token_admin);
+    let (exit_addr, exit_sac, exit_tok) = create_token(&env, &token_admin);
+
+    watched_sac.mint(&owner, &1_000);
+    exit_sac.mint(&filler, &1_000);
+    watched_tok.approve(&owner, &contract_id, &1_000, &20_000);
+
+    client.init(&admin, &wt1);
+    client.set_watchtower(&wt2, &true);
+    client.set_quorum(&2);
+    assert_eq!(client.get_quorum(), 2);
+
+    client.arm_seat(&owner, &watched_addr, &exit_addr, &1_000, &900, &TRIGGER_FLAG_TOGGLE, &80);
+
+    let evidence = BytesN::from_array(&env, &[0x99; 32]);
+    // First vote from wt1 -> not finalized yet
+    client.publish_alert(&wt1, &watched_addr, &TRIGGER_FLAG_TOGGLE, &95, &evidence);
+    assert!(client.get_alert(&watched_addr).is_none());
+
+    // Duplicate vote from wt1 -> still not finalized
+    client.publish_alert(&wt1, &watched_addr, &TRIGGER_FLAG_TOGGLE, &95, &evidence);
+    assert!(client.get_alert(&watched_addr).is_none());
+
+    // Second distinct vote from wt2 -> finalized!
+    client.publish_alert(&wt2, &watched_addr, &TRIGGER_FLAG_TOGGLE, &95, &evidence);
+    assert!(client.get_alert(&watched_addr).is_some());
+    assert_eq!(client.get_alert_count(), 1);
+
+    client.trigger_eject(&owner, &watched_addr, &filler, &1_000, &920);
+    assert_eq!(watched_tok.balance(&owner), 0);
+    assert_eq!(exit_tok.balance(&owner), 920);
+}

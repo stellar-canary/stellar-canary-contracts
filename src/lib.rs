@@ -2,6 +2,7 @@
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, token, Address, BytesN, Env,
+    Vec,
 };
 
 /// Trigger bitmask flags matching Watchtower incident types.
@@ -73,6 +74,8 @@ pub enum DataKey {
     Seat(Address, Address), // (owner, watched_token)
     Alert(Address),         // asset
     AlertCount,
+    QuorumThreshold,
+    AlertVotes(Address, u32, BytesN<32>), // (asset, trigger_flags, evidence_hash)
 }
 
 #[contract]
@@ -90,6 +93,7 @@ impl EjectorSeatContract {
         let wt_key = DataKey::Watchtower(initial_watchtower);
         env.storage().persistent().set(&wt_key, &true);
         env.storage().instance().set(&DataKey::AlertCount, &0u64);
+        env.storage().instance().set(&DataKey::QuorumThreshold, &1u32);
         Self::extend_instance_ttl(&env);
         Self::extend_persistent_ttl(&env, &wt_key);
         Ok(())
@@ -129,6 +133,34 @@ impl EjectorSeatContract {
         Self::extend_instance_ttl(&env);
         Self::extend_persistent_ttl(&env, &wt_key);
         Ok(())
+    }
+
+    /// Admin-only: set M-of-N watchtower quorum required to finalize an alert.
+    pub fn set_quorum(env: Env, threshold: u32) -> Result<(), EjectorError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EjectorError::NotInitialized)?;
+        admin.require_auth();
+
+        if threshold == 0 {
+            return Err(EjectorError::InvalidPolicy);
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::QuorumThreshold, &threshold);
+        Self::extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    /// Read the current Watchtower quorum threshold (defaults to 1).
+    pub fn get_quorum(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::QuorumThreshold)
+            .unwrap_or(1)
     }
 
     /// Arm a non-custodial Ejector Seat.
@@ -252,6 +284,46 @@ impl EjectorSeatContract {
         }
 
         let now = env.ledger().timestamp();
+        let quorum = Self::get_quorum(env.clone());
+
+        if quorum > 1 {
+            let vote_key =
+                DataKey::AlertVotes(asset.clone(), trigger_flags, evidence_hash.clone());
+            let mut votes: Vec<Address> = env
+                .storage()
+                .persistent()
+                .get(&vote_key)
+                .unwrap_or_else(|| Vec::new(&env));
+
+            if !votes.contains(&reporter) {
+                votes.push_back(reporter.clone());
+            }
+
+            if votes.len() < quorum {
+                env.storage().persistent().set(&vote_key, &votes);
+                Self::extend_persistent_ttl(&env, &vote_key);
+                Self::extend_instance_ttl(&env);
+
+                env.events().publish(
+                    (symbol_short!("canary"), symbol_short!("vote")),
+                    (asset.clone(), trigger_flags, votes.len()),
+                );
+
+                return Ok(CanaryAlert {
+                    asset,
+                    trigger_flags,
+                    severity,
+                    ledger: env.ledger().sequence(),
+                    timestamp: now,
+                    expires_at: now.saturating_add(DEFAULT_ALERT_TTL_SECS),
+                    evidence_hash,
+                    reporter,
+                });
+            }
+
+            env.storage().persistent().remove(&vote_key);
+        }
+
         let alert = CanaryAlert {
             asset: asset.clone(),
             trigger_flags,
