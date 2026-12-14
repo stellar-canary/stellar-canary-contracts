@@ -93,6 +93,13 @@ stellar contract deploy \
   --network testnet
 ```
 
+### Live Testnet Deployment
+- **Contract ID:** `CDCMLNLSOXRVT7M2TXELTPJESYZHLFC2FS3H6Q62USXORWMAHYVJSSJ4`
+- **Admin & Initial Watchtower:** `GBNH2VUUT67MTHQHNWMQOYWUMJXUIIUVYIOCSWNF5Q5IYZHUXYPPRHAB`
+- **WASM SHA-256:** `24edef3bc135b8b66ab716a3a7b80a4cd416f21051551c02aae5ec53f341bfdf`
+- **Stellar Expert:** [View Contract on Testnet](https://stellar.expert/explorer/testnet/contract/CDCMLNLSOXRVT7M2TXELTPJESYZHLFC2FS3H6Q62USXORWMAHYVJSSJ4)
+- **Stellar Lab:** [Inspect Contract on Stellar Lab](https://lab.stellar.org/r/testnet/contract/CDCMLNLSOXRVT7M2TXELTPJESYZHLFC2FS3H6Q62USXORWMAHYVJSSJ4)
+
 ---
 
 ## CLI Invocation Examples (`stellar contract invoke`)
